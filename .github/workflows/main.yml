@@ -1,0 +1,164 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - name: Create app files
+        run: |
+          mkdir -p app/src/main/java/com/example/mygallery
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "MyGallery"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.example.mygallery'
+              compileSdk 34
+              defaultConfig { applicationId "com.example.mygallery"; minSdk 29; targetSdk 34; versionCode 1; versionName "1.0" }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
+              <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+              <application android:label="MyGallery" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/mygallery/MainActivity.java <<'EOF'
+          package com.example.mygallery;
+          import android.*;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.graphics.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.util.Size;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+          public class MainActivity extends Activity {
+              static class Item { Uri uri; boolean video; }
+              LinkedHashMap<String,List<Item>> folders = new LinkedHashMap<>();
+              ExecutorService ex = Executors.newFixedThreadPool(4);
+              int screen = 0; String currentFolder;
+              public void onCreate(Bundle b){ super.onCreate(b); check(); }
+              void check(){
+                  String[] p = Build.VERSION.SDK_INT>=33 ? new String[]{Manifest.permission.READ_MEDIA_IMAGES,Manifest.permission.READ_MEDIA_VIDEO} : new String[]{Manifest.permission.READ_EXTERNAL_STORAGE};
+                  if(checkSelfPermission(p[0])!=PackageManager.PERMISSION_GRANTED){
+                      LinearLayout l=new LinearLayout(this); l.setOrientation(1); l.setGravity(Gravity.CENTER); l.setPadding(60,60,60,60); l.setBackgroundColor(Color.BLACK);
+                      TextView t=new TextView(this); t.setText("MyGallery\n\nFast. Private. Yours."); t.setTextColor(Color.WHITE); t.setTextSize(24); t.setGravity(Gravity.CENTER);
+                      Button btn=new Button(this); btn.setText("Allow Photos and Videos");
+                      btn.setOnClickListener(v->requestPermissions(p,1));
+                      l.addView(t); l.addView(btn); setContentView(l);
+                  } else load();
+              }
+              public void onRequestPermissionsResult(int r,String[] p,int[] g){ if(g.length>0&&g[0]==PackageManager.PERMISSION_GRANTED) load(); else check(); }
+              void load(){
+                  new Thread(()->{
+                      folders.clear();
+                      Uri uri=MediaStore.Files.getContentUri("external");
+                      String[] proj={MediaStore.Files.FileColumns._ID,MediaStore.Files.FileColumns.BUCKET_DISPLAY_NAME,MediaStore.Files.FileColumns.MEDIA_TYPE};
+                      String sel=MediaStore.Files.FileColumns.MEDIA_TYPE+"="+MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE+" OR "+MediaStore.Files.FileColumns.MEDIA_TYPE+"="+MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO;
+                      Cursor c=getContentResolver().query(uri,proj,sel,null,MediaStore.Files.FileColumns.DATE_MODIFIED+" DESC");
+                      if(c!=null){ while(c.moveToNext()){
+                          long id=c.getLong(0); String bucket=c.getString(1); if(bucket==null) bucket="Others";
+                          Item it=new Item(); it.video=c.getInt(2)==MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO;
+                          it.uri=ContentUris.withAppendedId(it.video?MediaStore.Video.Media.EXTERNAL_CONTENT_URI:MediaStore.Images.Media.EXTERNAL_CONTENT_URI,id);
+                          folders.computeIfAbsent(bucket,k->new ArrayList<>()).add(it);
+                      } c.close(); }
+                      runOnUiThread(this::showFolders);
+                  }).start();
+              }
+              TextView title(String s){ TextView t=new TextView(this); t.setText(s); t.setTextColor(Color.WHITE); t.setTextSize(22); t.setPadding(30,40,30,20); return t; }
+              void showFolders(){
+                  screen=0;
+                  LinearLayout l=new LinearLayout(this); l.setOrientation(1); l.setBackgroundColor(Color.BLACK);
+                  l.addView(title("MyGallery"));
+                  GridView g=new GridView(this); g.setNumColumns(2); g.setPadding(10,10,10,10);
+                  List<String> names=new ArrayList<>(folders.keySet());
+                  g.setAdapter(new BaseAdapter(){
+                      public int getCount(){return names.size();} public Object getItem(int i){return names.get(i);} public long getItemId(int i){return i;}
+                      public View getView(int i,View v,ViewGroup parent){
+                          FrameLayout f=new FrameLayout(MainActivity.this);
+                          ImageView im=new ImageView(MainActivity.this); im.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                          f.addView(im,new FrameLayout.LayoutParams(-1,420));
+                          TextView t=new TextView(MainActivity.this); t.setText(names.get(i)+"\n"+folders.get(names.get(i)).size()); t.setTextColor(Color.WHITE); t.setBackgroundColor(0x88000000); t.setPadding(16,16,16,16);
+                          FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-1,-2); lp.gravity=Gravity.BOTTOM; f.addView(t,lp);
+                          thumb(im,folders.get(names.get(i)).get(0).uri);
+                          return f;
+                      }
+                  });
+                  g.setOnItemClickListener((a,v,i,id)->showFolder(names.get(i)));
+                  l.addView(g); setContentView(l);
+              }
+              void showFolder(String name){
+                  screen=1; currentFolder=name;
+                  LinearLayout l=new LinearLayout(this); l.setOrientation(1); l.setBackgroundColor(Color.BLACK);
+                  l.addView(title("←  "+name));
+                  GridView g=new GridView(this); g.setNumColumns(3);
+                  List<Item> items=folders.get(name);
+                  g.setAdapter(new BaseAdapter(){
+                      public int getCount(){return items.size();} public Object getItem(int i){return items.get(i);} public long getItemId(int i){return i;}
+                      public View getView(int i,View v,ViewGroup parent){
+                          FrameLayout f=new FrameLayout(MainActivity.this);
+                          ImageView im=new ImageView(MainActivity.this); im.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                          f.addView(im,new FrameLayout.LayoutParams(-1,360));
+                          if(items.get(i).video){ TextView t=new TextView(MainActivity.this); t.setText("▶"); t.setTextColor(Color.WHITE); t.setTextSize(28); t.setGravity(Gravity.CENTER); f.addView(t,new FrameLayout.LayoutParams(-1,360)); }
+                          thumb(im,items.get(i).uri); return f;
+                      }
+                  });
+                  g.setOnItemClickListener((a,v,i,id)->showItem(items.get(i)));
+                  l.addView(g); setContentView(l);
+              }
+              void showItem(Item it){
+                  screen=2;
+                  if(it.video){
+                      VideoView vv=new VideoView(this); vv.setVideoURI(it.uri); vv.setMediaController(new MediaController(this)); setContentView(vv); vv.start();
+                  } else {
+                      ImageView im=new ImageView(this); im.setBackgroundColor(Color.BLACK); im.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                      ex.execute(()->{ try{ Bitmap bm=getContentResolver().loadThumbnail(it.uri,new Size(1200,1200),null); runOnUiThread(()->im.setImageBitmap(bm)); }catch(Exception e){} });
+                      setContentView(im);
+                  }
+              }
+              void thumb(ImageView im,Uri uri){
+                  im.setImageBitmap(null);
+                  ex.execute(()->{ try{ Bitmap bm=getContentResolver().loadThumbnail(uri,new Size(300,300),null); runOnUiThread(()->im.setImageBitmap(bm)); }catch(Exception e){} });
+              }
+              public void onBackPressed(){ if(screen==2) showFolder(currentFolder); else if(screen==1) showFolders(); else super.onBackPressed(); }
+          }
+          EOF
+      - name: Build APK
+        run: gradle assembleDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyGallery-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
